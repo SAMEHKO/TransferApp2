@@ -4,8 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import android.util.Xml
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -51,6 +52,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
@@ -58,10 +62,13 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -152,9 +159,23 @@ data class SavedSheet(
     val rows: List<RowItem>
 )
 
+private enum class AdminAction {
+    OPEN_SETTINGS,
+    PUBLISH_CLOUD
+}
+
 private const val PREFS_NAME = "transfer_sheets_prefs"
 private const val KEY_SHEETS = "saved_sheets_json"
 private const val KEY_ACTIVE_ID = "active_sheet_id"
+private const val KEY_GH_OWNER = "gh_owner"
+private const val KEY_GH_REPO = "gh_repo"
+private const val KEY_GH_TOKEN = "gh_token"
+private const val KEY_ADMIN_PIN = "admin_pin"
+private const val KEY_INV_HASH = "inventory_sha256"
+private const val DEFAULT_GH_OWNER = "SAMEHKO"
+private const val DEFAULT_GH_REPO = "TransferApp"
+private const val DEFAULT_ADMIN_PIN = "1234"
+private const val REMOTE_INVENTORY_FILE = "inventory.xlsx"
 private const val INVENTORY_FILE_NAME = "inventory_master.json"
 private const val TWENTY_FOUR_HOURS_MS = 24L * 60L * 60L * 1000L
 
@@ -235,6 +256,15 @@ private fun saveInventory(context: Context, items: List<InventoryProduct>) {
 private fun deleteInventory(context: Context) {
     val file = File(context.filesDir, INVENTORY_FILE_NAME)
     if (file.exists()) file.delete()
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .remove(KEY_INV_HASH)
+        .apply()
+}
+
+private fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    return digest.joinToString("") { "%02x".format(it) }
 }
 
 private fun cleanSpaces(text: String): String {
@@ -310,24 +340,22 @@ private fun columnLettersToIndex(col: String): Int {
     return idx - 1
 }
 
-private fun readAllXlsxRows(context: Context, uri: Uri): List<Map<String, String>> {
+private fun readAllXlsxRowsFromStream(inputStream: InputStream): List<Map<String, String>> {
     var sharedStringsBytes: ByteArray? = null
     var sheetBytes: ByteArray? = null
 
-    context.contentResolver.openInputStream(uri)?.use { inputStream ->
-        ZipInputStream(inputStream).use { zip ->
-            var entry = zip.nextEntry
-            while (entry != null) {
-                val name = entry.name
-                when {
-                    name == "xl/sharedStrings.xml" -> sharedStringsBytes = zip.readBytes()
-                    name == "xl/worksheets/sheet1.xml" || (sheetBytes == null && name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml")) -> {
-                        sheetBytes = zip.readBytes()
-                    }
+    ZipInputStream(inputStream).use { zip ->
+        var entry = zip.nextEntry
+        while (entry != null) {
+            val name = entry.name
+            when {
+                name == "xl/sharedStrings.xml" -> sharedStringsBytes = zip.readBytes()
+                name == "xl/worksheets/sheet1.xml" || (sheetBytes == null && name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml")) -> {
+                    sheetBytes = zip.readBytes()
                 }
-                zip.closeEntry()
-                entry = zip.nextEntry
             }
+            zip.closeEntry()
+            entry = zip.nextEntry
         }
     }
 
@@ -386,11 +414,10 @@ private fun readAllXlsxRows(context: Context, uri: Uri): List<Map<String, String
     return rows
 }
 
-private fun importInventoryFromXlsx(context: Context, uri: Uri): List<InventoryProduct> {
-    val rows = readAllXlsxRows(context, uri)
+private fun parseInventoryFromBytes(xlsxBytes: ByteArray): List<InventoryProduct> {
+    val rows = readAllXlsxRowsFromStream(ByteArrayInputStream(xlsxBytes))
     if (rows.isEmpty()) return emptyList()
 
-    // Find the header row (scans first 15 rows; in نموذج مخزون.xlsx it's Row 5)
     var headerRowIdx = -1
     for (i in 0 until minOf(15, rows.size)) {
         val values = rows[i].values.map { cleanSpaces(it) }
@@ -414,7 +441,6 @@ private fun importInventoryFromXlsx(context: Context, uri: Uri): List<InventoryP
     var totalBalanceCol = ""
     var totalReceivedCol = ""
 
-    // Pair of (branchName, balanceCol, receivedColOrEmpty)
     val branchDefs = mutableListOf<Triple<String, String, String>>()
 
     if (headerRowIdx >= 0) {
@@ -503,6 +529,112 @@ private fun importInventoryFromXlsx(context: Context, uri: Uri): List<InventoryP
         )
     }
     return products
+}
+
+private sealed class SyncDownloadResult {
+    data class Updated(val items: List<InventoryProduct>) : SyncDownloadResult()
+    object AlreadyUpToDate : SyncDownloadResult()
+    object NotFoundOnServer : SyncDownloadResult()
+    data class Error(val message: String) : SyncDownloadResult()
+}
+
+private suspend fun syncInventoryFromCloud(
+    context: Context,
+    owner: String,
+    repo: String,
+    force: Boolean
+): SyncDownloadResult = withContext(Dispatchers.IO) {
+    try {
+        val cacheBust = System.currentTimeMillis()
+        val urlStr = "https://raw.githubusercontent.com/$owner/$repo/main/$REMOTE_INVENTORY_FILE?v=$cacheBust"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 25000
+        }
+        val code = conn.responseCode
+        if (code == 404) {
+            return@withContext SyncDownloadResult.NotFoundOnServer
+        }
+        if (code !in 200..299) {
+            return@withContext SyncDownloadResult.Error("HTTP $code")
+        }
+        val bytes = conn.inputStream.use { it.readBytes() }
+        val newHash = sha256Hex(bytes)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val oldHash = prefs.getString(KEY_INV_HASH, null)
+
+        if (!force && oldHash == newHash && File(context.filesDir, INVENTORY_FILE_NAME).exists()) {
+            return@withContext SyncDownloadResult.AlreadyUpToDate
+        }
+
+        val parsed = parseInventoryFromBytes(bytes)
+        if (parsed.isEmpty()) {
+            return@withContext SyncDownloadResult.Error("ملف الإكسل فارغ")
+        }
+        saveInventory(context, parsed)
+        prefs.edit().putString(KEY_INV_HASH, newHash).apply()
+        SyncDownloadResult.Updated(parsed)
+    } catch (e: Exception) {
+        SyncDownloadResult.Error(e.message ?: "خطأ في الاتصال")
+    }
+}
+
+private suspend fun publishInventoryToGitHub(
+    context: Context,
+    xlsxBytes: ByteArray,
+    owner: String,
+    repo: String,
+    token: String
+): Result<Unit> = withContext(Dispatchers.IO) {
+    try {
+        val apiUrl = "https://api.github.com/repos/$owner/$repo/contents/$REMOTE_INVENTORY_FILE"
+        var existingSha: String? = null
+
+        val getConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", "application/vnd.github+json")
+            connectTimeout = 15000
+            readTimeout = 15000
+        }
+        if (getConn.responseCode == 200) {
+            val body = getConn.inputStream.bufferedReader().use { it.readText() }
+            existingSha = JSONObject(body).optString("sha", "").ifEmpty { null }
+        }
+
+        val payload = JSONObject().apply {
+            put("message", "Update inventory.xlsx from mobile")
+            put("content", Base64.encodeToString(xlsxBytes, Base64.NO_WRAP))
+            if (existingSha != null) put("sha", existingSha)
+        }
+
+        val putConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "PUT"
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            connectTimeout = 20000
+            readTimeout = 30000
+        }
+        putConn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+
+        val putCode = putConn.responseCode
+        if (putCode in 200..299) {
+            val hash = sha256Hex(xlsxBytes)
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_INV_HASH, hash)
+                .apply()
+            Result.success(Unit)
+        } else {
+            val err = putConn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $putCode"
+            Result.failure(Exception("فشل الرفع ($putCode): $err"))
+        }
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
 }
 
 private fun loadValidSheets(context: Context): List<SavedSheet> {
@@ -638,11 +770,19 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TransferApp(onSendEmail: (File) -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+    var ghOwner by remember { mutableStateOf(prefs.getString(KEY_GH_OWNER, DEFAULT_GH_OWNER) ?: DEFAULT_GH_OWNER) }
+    var ghRepo by remember { mutableStateOf(prefs.getString(KEY_GH_REPO, DEFAULT_GH_REPO) ?: DEFAULT_GH_REPO) }
+    var ghToken by remember { mutableStateOf(prefs.getString(KEY_GH_TOKEN, "") ?: "") }
+    var adminPin by remember { mutableStateOf(prefs.getString(KEY_ADMIN_PIN, DEFAULT_ADMIN_PIN) ?: DEFAULT_ADMIN_PIN) }
+    var pendingAdminAction by remember { mutableStateOf<AdminAction?>(null) }
+    var isSyncing by remember { mutableStateOf(false) }
 
     var inventoryList by remember { mutableStateOf(loadInventory(context)) }
     val inventoryIndex = remember(inventoryList) { InventoryIndex(inventoryList) }
 
-    // 0 = Transfer Sheet mode, 1 = Branch Stock Check mode
     var activeMode by remember { mutableIntStateOf(0) }
     var branchSearchInput by remember { mutableStateOf("") }
     var selectedBranchProduct by remember { mutableStateOf<InventoryProduct?>(null) }
@@ -651,8 +791,7 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
 
     val initialSheets = remember { loadValidSheets(context) }
     val initialActiveId = remember {
-        val savedActiveId = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ACTIVE_ID, null)
+        val savedActiveId = prefs.getString(KEY_ACTIVE_ID, null)
         if (savedActiveId != null && initialSheets.any { it.id == savedActiveId }) {
             savedActiveId
         } else {
@@ -674,6 +813,7 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
     var showSeparatorDialog by remember { mutableStateOf(false) }
     var showOptionsMenu by remember { mutableStateOf(false) }
     var showSavedSheetsDialog by remember { mutableStateOf(false) }
+    var showSyncSettingsDialog by remember { mutableStateOf(false) }
     var editItem by remember { mutableStateOf<RowItem.Item?>(null) }
     var showCamera by remember { mutableStateOf(true) }
     var torchEnabled by remember { mutableStateOf(false) }
@@ -696,21 +836,82 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
             .keys
     }
 
-    val inventoryPickerLauncher = rememberLauncherForActivityResult(
+    // Auto-sync on app launch for all devices
+    LaunchedEffect(Unit) {
+        isSyncing = true
+        when (val res = syncInventoryFromCloud(context, ghOwner, ghRepo, force = false)) {
+            is SyncDownloadResult.Updated -> {
+                inventoryList = res.items
+                Toast.makeText(context, "🔄 تم تحديث المخزون تلقائياً (${res.items.size} صنف)", Toast.LENGTH_SHORT).show()
+            }
+            else -> Unit
+        }
+        isSyncing = false
+    }
+
+    val localImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            try {
-                val imported = importInventoryFromXlsx(context, uri)
-                if (imported.isEmpty()) {
-                    Toast.makeText(context, "لم يتم العثور على أصناف في الملف", Toast.LENGTH_LONG).show()
-                } else {
-                    inventoryList = imported
-                    saveInventory(context, imported)
-                    Toast.makeText(context, "تم استيراد ${imported.size} صنف من المخزون بنجاح", Toast.LENGTH_LONG).show()
+            scope.launch {
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
+                    if (bytes == null) {
+                        Toast.makeText(context, "تعذر قراءة الملف", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    val imported = withContext(Dispatchers.IO) { parseInventoryFromBytes(bytes) }
+                    if (imported.isEmpty()) {
+                        Toast.makeText(context, "لم يتم العثور على أصناف في الملف", Toast.LENGTH_LONG).show()
+                    } else {
+                        withContext(Dispatchers.IO) { saveInventory(context, imported) }
+                        inventoryList = imported
+                        Toast.makeText(context, "تم الاستيراد محلياً (${imported.size} صنف)", Toast.LENGTH_LONG).show()
+                    }
+                } catch (_: Exception) {
+                    Toast.makeText(context, "تأكد أن الملف بصيغة .xlsx", Toast.LENGTH_LONG).show()
                 }
-            } catch (_: Exception) {
-                Toast.makeText(context, "تعذر قراءة الملف، تأكد أنه بصيغة .xlsx", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val cloudPublishLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isSyncing = true
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
+                    if (bytes == null) {
+                        Toast.makeText(context, "تعذر قراءة الملف", Toast.LENGTH_SHORT).show()
+                        isSyncing = false
+                        return@launch
+                    }
+                    val imported = withContext(Dispatchers.IO) { parseInventoryFromBytes(bytes) }
+                    if (imported.isEmpty()) {
+                        Toast.makeText(context, "لم يتم العثور على أصناف في الملف", Toast.LENGTH_LONG).show()
+                        isSyncing = false
+                        return@launch
+                    }
+                    withContext(Dispatchers.IO) { saveInventory(context, imported) }
+                    inventoryList = imported
+
+                    val uploadRes = publishInventoryToGitHub(context, bytes, ghOwner, ghRepo, ghToken.trim())
+                    if (uploadRes.isSuccess) {
+                        Toast.makeText(context, "☁️ تم نشر المخزون لجميع الأجهزة (${imported.size} صنف)", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(context, uploadRes.exceptionOrNull()?.message ?: "فشل النشر", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(context, "خطأ: ${e.message}", Toast.LENGTH_LONG).show()
+                } finally {
+                    isSyncing = false
+                }
             }
         }
     }
@@ -740,7 +941,7 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
         }
     }
 
-    val isDialogOpen = showQtyDialog || showManualDialog || showSeparatorDialog || showSavedSheetsDialog || editItem != null
+    val isDialogOpen = showQtyDialog || showManualDialog || showSeparatorDialog || showSavedSheetsDialog || showSyncSettingsDialog || pendingAdminAction != null || editItem != null
 
     Column(
         modifier = Modifier
@@ -754,25 +955,64 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(if (showCamera) Color(0xFFE8F5E9) else Color(0xFFFFEBEE))
-                    .clickable {
-                        showCamera = !showCamera
-                        if (!showCamera) torchEnabled = false
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = if (showCamera) "📷 إيقاف" else "📷 تشغيل",
-                    fontSize = 13.sp,
-                    color = if (showCamera) Color(0xFF1B5E20) else Color(0xFFB71C1C)
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (showCamera) Color(0xFFE8F5E9) else Color(0xFFFFEBEE))
+                        .clickable {
+                            showCamera = !showCamera
+                            if (!showCamera) torchEnabled = false
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (showCamera) "📷 إيقاف" else "📷 تشغيل",
+                        fontSize = 12.sp,
+                        color = if (showCamera) Color(0xFF1B5E20) else Color(0xFFB71C1C)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xFFE3F2FD))
+                        .clickable(enabled = !isSyncing) {
+                            scope.launch {
+                                isSyncing = true
+                                when (val res = syncInventoryFromCloud(context, ghOwner, ghRepo, force = true)) {
+                                    is SyncDownloadResult.Updated -> {
+                                        inventoryList = res.items
+                                        Toast.makeText(context, "✅ تم تحديث المخزون (${res.items.size} صنف)", Toast.LENGTH_SHORT).show()
+                                    }
+                                    SyncDownloadResult.AlreadyUpToDate -> {
+                                        Toast.makeText(context, "المخزون محدّث بالفعل", Toast.LENGTH_SHORT).show()
+                                    }
+                                    SyncDownloadResult.NotFoundOnServer -> {
+                                        Toast.makeText(context, "لا يوجد ملف مخزون منشور بعد", Toast.LENGTH_LONG).show()
+                                    }
+                                    is SyncDownloadResult.Error -> {
+                                        Toast.makeText(context, "تعذر التحديث: ${res.message}", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                                isSyncing = false
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (isSyncing) "⏳ جاري..." else "🔄 تحديث",
+                        fontSize = 12.sp,
+                        color = Color(0xFF0D47A1)
+                    )
+                }
             }
 
             Text(
-                text = if (activeMode == 0) "ورقة تحويل بين الفروع" else "التشييك على كميات الفروع",
+                text = if (activeMode == 0) "ورقة التحويل" else "فحص الفروع",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -793,15 +1033,29 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
                     onDismissRequest = { showOptionsMenu = false }
                 ) {
                     DropdownMenuItem(
-                        text = { Text("📥 استيراد ملف المخزون (${inventoryList.size} صنف)") },
+                        text = { Text("🔒☁️ نشر المخزون لجميع الأجهزة") },
                         onClick = {
                             showOptionsMenu = false
-                            inventoryPickerLauncher.launch(
+                            pendingAdminAction = AdminAction.PUBLISH_CLOUD
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("📥 استيراد مخزون على هذا الجهاز فقط") },
+                        onClick = {
+                            showOptionsMenu = false
+                            localImportLauncher.launch(
                                 arrayOf(
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     "*/*"
                                 )
                             )
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("🔒⚙️ إعدادات المزامنة (المشرف)") },
+                        onClick = {
+                            showOptionsMenu = false
+                            pendingAdminAction = AdminAction.OPEN_SETTINGS
                         }
                     )
                     if (inventoryList.isNotEmpty()) {
@@ -817,21 +1071,6 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
                             }
                         )
                     }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("🔍 التشييك على الكميات في الفروع") },
-                        onClick = {
-                            showOptionsMenu = false
-                            activeMode = 1
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("📋 ورقة التحويل") },
-                        onClick = {
-                            showOptionsMenu = false
-                            activeMode = 0
-                        }
-                    )
                     HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("📄 الأوراق المحفوظة (24 ساعة)") },
@@ -1091,7 +1330,6 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
                 }
             }
         } else {
-            // ===== BRANCH STOCK CHECK MODE =====
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1161,20 +1399,31 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("لم يتم استيراد ملف المخزون بعد", fontWeight = FontWeight.Bold)
+                        Text("لا توجد بيانات مخزون بعد", fontWeight = FontWeight.Bold)
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(
                             onClick = {
-                                inventoryPickerLauncher.launch(
-                                    arrayOf(
-                                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                        "*/*"
-                                    )
-                                )
+                                scope.launch {
+                                    isSyncing = true
+                                    when (val res = syncInventoryFromCloud(context, ghOwner, ghRepo, force = true)) {
+                                        is SyncDownloadResult.Updated -> {
+                                            inventoryList = res.items
+                                            Toast.makeText(context, "✅ تم جلب المخزون (${res.items.size} صنف)", Toast.LENGTH_SHORT).show()
+                                        }
+                                        SyncDownloadResult.NotFoundOnServer -> {
+                                            Toast.makeText(context, "لم ينشر المشرف ملف المخزون بعد", Toast.LENGTH_LONG).show()
+                                        }
+                                        is SyncDownloadResult.Error -> {
+                                            Toast.makeText(context, "خطأ: ${res.message}", Toast.LENGTH_LONG).show()
+                                        }
+                                        SyncDownloadResult.AlreadyUpToDate -> Unit
+                                    }
+                                    isSyncing = false
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF107C41))
                         ) {
-                            Text("📥 استيراد ملف المخزون (.xlsx)")
+                            Text("🔄 جلب المخزون من السحابة")
                         }
                     }
                 }
@@ -1359,6 +1608,153 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
                 }
             }
         }
+    }
+
+    // Admin Passcode Verification Dialog
+    pendingAdminAction?.let { action ->
+        var enteredPin by remember { mutableStateOf("") }
+        var pinError by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { pendingAdminAction = null },
+            title = { Text("🔒 صلاحية المشرف") },
+            text = {
+                Column {
+                    Text(
+                        text = "أدخل رمز المشرف للمتابعة (الافتراضي لأول مرة: 1234):",
+                        fontSize = 13.sp,
+                        color = Color.Gray
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = enteredPin,
+                        onValueChange = {
+                            enteredPin = it
+                            pinError = false
+                        },
+                        label = { Text("رمز المشرف") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        isError = pinError,
+                        singleLine = true
+                    )
+                    if (pinError) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text("❌ رمز المشرف غير صحيح", color = Color(0xFFB71C1C), fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (enteredPin.trim() == adminPin) {
+                            pendingAdminAction = null
+                            when (action) {
+                                AdminAction.OPEN_SETTINGS -> showSyncSettingsDialog = true
+                                AdminAction.PUBLISH_CLOUD -> {
+                                    if (ghToken.isBlank()) {
+                                        showSyncSettingsDialog = true
+                                        Toast.makeText(context, "أدخل رمز النشر (GitHub Token) أولاً", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        cloudPublishLauncher.launch(
+                                            arrayOf(
+                                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                                "*/*"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            pinError = true
+                        }
+                    }
+                ) {
+                    Text("دخول")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAdminAction = null }) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    if (showSyncSettingsDialog) {
+        var tempOwner by remember { mutableStateOf(ghOwner) }
+        var tempRepo by remember { mutableStateOf(ghRepo) }
+        var tempToken by remember { mutableStateOf(ghToken) }
+        var tempPin by remember { mutableStateOf(adminPin) }
+
+        AlertDialog(
+            onDismissRequest = { showSyncSettingsDialog = false },
+            title = { Text("إعدادات المزامنة (المشرف)") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "هذه الإعدادات تُضبط في جوال المشرف فقط:",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = tempPin,
+                        onValueChange = { tempPin = it },
+                        label = { Text("تغيير رمز المشرف") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = tempOwner,
+                        onValueChange = { tempOwner = it },
+                        label = { Text("اسم حساب GitHub") },
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = tempRepo,
+                        onValueChange = { tempRepo = it },
+                        label = { Text("اسم المستودع") },
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = tempToken,
+                        onValueChange = { tempToken = it },
+                        label = { Text("رمز النشر (GitHub Token)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        ghOwner = tempOwner.trim().ifEmpty { DEFAULT_GH_OWNER }
+                        ghRepo = tempRepo.trim().ifEmpty { DEFAULT_GH_REPO }
+                        ghToken = tempToken.trim()
+                        adminPin = tempPin.trim().ifEmpty { DEFAULT_ADMIN_PIN }
+                        prefs.edit()
+                            .putString(KEY_GH_OWNER, ghOwner)
+                            .putString(KEY_GH_REPO, ghRepo)
+                            .putString(KEY_GH_TOKEN, ghToken)
+                            .putString(KEY_ADMIN_PIN, adminPin)
+                            .apply()
+                        showSyncSettingsDialog = false
+                        Toast.makeText(context, "تم حفظ إعدادات المشرف", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("حفظ")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSyncSettingsDialog = false }) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 
     if (showSavedSheetsDialog) {
